@@ -18,6 +18,115 @@ namespace WFC = ABI::Windows::Foundation::Collections;
 namespace WM = ABI::Windows::Media;
 
 H264SinkStats h264SinkStats = {};
+
+// Latency (see H264SinkLatency). The encoder strips the capture time from its output samples, so the input
+// samples of the encoder are noted by a hook (H264SinkNoteEncoderInput), and found again in the sink by their
+// sample time (kept by the encoder). The presentation clock can't be used: it follows the samples
+// (clock - sample time is always one frame).
+static SRWLOCK latencyLock = SRWLOCK_INIT;
+static H264SinkLatency latencyStats = {};
+
+#define ENCODER_INPUTS 64 // ~2 s at 30 fps: more than the frames inside the encoder
+struct EncoderInput
+{
+	LONGLONG sampleTime, inputTime, captureTime;
+};
+static EncoderInput encoderInputs[ENCODER_INPUTS];
+static LONG encoderInputCount = 0; // total, the last ENCODER_INPUTS are kept
+
+void H264SinkNoteEncoderInput(LONGLONG sampleTime, LONGLONG inputTime, LONGLONG captureTime)
+{
+	AcquireSRWLockExclusive(&latencyLock);
+	EncoderInput &input = encoderInputs[encoderInputCount % ENCODER_INPUTS];
+	input.sampleTime = sampleTime;
+	input.inputTime = inputTime;
+	input.captureTime = captureTime;
+	encoderInputCount++;
+	ReleaseSRWLockExclusive(&latencyLock);
+}
+
+// Finds the encoder input of an output sample, by its sample time (the encoder may round it to the ms).
+// Returns FALSE when not found; *nearest is then the smallest difference seen (-1: no input at all).
+static BOOL FindEncoderInput(LONGLONG sampleTime, EncoderInput *found, LONGLONG *nearest)
+{
+	LONGLONG best = -1;
+	AcquireSRWLockShared(&latencyLock);
+	LONG count = encoderInputCount < ENCODER_INPUTS ? encoderInputCount : ENCODER_INPUTS;
+	for (LONG i = 0; i < count; i++)
+	{
+		LONGLONG diff = encoderInputs[i].sampleTime - sampleTime;
+		if (diff < 0) diff = -diff;
+		if (best < 0 || diff < best)
+		{
+			best = diff;
+			*found = encoderInputs[i];
+		}
+	}
+	ReleaseSRWLockShared(&latencyLock);
+	*nearest = best;
+	return best >= 0 && best <= 10000;
+}
+
+static void AddLatency(LONGLONG encoded, LONGLONG sent, LONGLONG camera)
+{
+	AcquireSRWLockExclusive(&latencyLock);
+	if (latencyStats.count == 0 || encoded < latencyStats.encodedMin) latencyStats.encodedMin = encoded;
+	if (latencyStats.count == 0 || encoded > latencyStats.encodedMax) latencyStats.encodedMax = encoded;
+	if (latencyStats.count == 0 || sent > latencyStats.sentMax) latencyStats.sentMax = sent;
+	latencyStats.encodedSum += encoded;
+	latencyStats.sentSum += sent;
+	latencyStats.count++;
+	if (camera >= 0)
+	{
+		latencyStats.cameraSum += camera;
+		latencyStats.cameraCount++;
+	}
+	ReleaseSRWLockExclusive(&latencyLock);
+}
+
+void H264SinkTakeLatency(H264SinkLatency *latency)
+{
+	AcquireSRWLockExclusive(&latencyLock);
+	*latency = latencyStats;
+	memset(&latencyStats, 0, sizeof(latencyStats));
+	ReleaseSRWLockExclusive(&latencyLock);
+}
+
+// QPC time in 100 ns units, as MFSampleExtension_DeviceTimestamp
+LONGLONG H264SinkQpcNow()
+{
+	static LARGE_INTEGER frequency = {};
+	if (frequency.QuadPart == 0) QueryPerformanceFrequency(&frequency);
+	LARGE_INTEGER counter;
+	QueryPerformanceCounter(&counter);
+	return (counter.QuadPart / frequency.QuadPart) * 10000000 +
+		(counter.QuadPart % frequency.QuadPart) * 10000000 / frequency.QuadPart;
+}
+
+// Prints the attributes of a sample (-v, first sample): which metadata survives the encoder
+static void PrintSampleAttributes(IMFSample *sample)
+{
+	UINT32 count = 0;
+	sample->GetCount(&count);
+	printf("  first sample attributes (%u):\n", count);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		GUID key;
+		PROPVARIANT value;
+		PropVariantInit(&value);
+		if (FAILED(sample->GetItemByIndex(i, &key, &value))) continue;
+		printf("    {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X} ", (unsigned long)key.Data1, key.Data2, key.Data3,
+			key.Data4[0], key.Data4[1], key.Data4[2], key.Data4[3], key.Data4[4], key.Data4[5], key.Data4[6], key.Data4[7]);
+		switch (value.vt)
+		{
+		case VT_UI4: printf("UINT32 %lu\n", (unsigned long)value.ulVal); break;
+		case VT_UI8: printf("UINT64 %llu\n", (unsigned long long)value.uhVal.QuadPart); break;
+		case VT_R8: printf("double %f\n", value.dblVal); break;
+		default: printf("type %u\n", (unsigned)value.vt); break;
+		}
+		PropVariantClear(&value);
+	}
+}
 static H264SinkFormat sinkFormat = {};
 
 // Requests outstanding at the start: lets the encoder run ahead of the network a little
@@ -119,6 +228,7 @@ class H264StreamSink : public IMFStreamSink, public IMFMediaTypeHandler
 	BOOL shutdown = FALSE;
 	BYTE *convertBuffer = nullptr;
 	DWORD convertBufferSize = 0;
+	BOOL latencyChecked = FALSE;
 
 	~H264StreamSink()
 	{
@@ -350,6 +460,14 @@ public:
 	STDMETHODIMP ProcessSample(IMFSample *sample) override
 	{
 		if (sample == nullptr) return E_POINTER;
+
+		// Latency: the input of this frame in the encoder (noted by the encoder hook) -> encoded sample in the sink
+		LONGLONG arrivalTime = H264SinkQpcNow();
+		LONGLONG sampleTime = 0, nearest = -1;
+		EncoderInput input = {};
+		BOOL haveSampleTime = SUCCEEDED(sample->GetSampleTime(&sampleTime));
+		BOOL measured = haveSampleTime && FindEncoderInput(sampleTime, &input, &nearest);
+
 		EnterCriticalSection(&lock);
 		HRESULT hr = CheckShutdown();
 		if (FAILED(hr))
@@ -376,6 +494,7 @@ public:
 				{
 					printf("  first sample: %lu bytes, %s, %s\n", size, cleanPoint ? "keyframe" : "not a keyframe",
 						avcc ? "length-prefixed (converted to Annex-B)" : "Annex-B");
+					PrintSampleAttributes(sample);
 				}
 			}
 
@@ -413,7 +532,30 @@ public:
 
 		// Ask for the next one
 		HRESULT requestHr = eventQueue->QueueEventParamVar(MEStreamSinkRequestSample, GUID_NULL, S_OK, nullptr);
+		BOOL firstCheck = !latencyChecked;
+		latencyChecked = TRUE;
 		LeaveCriticalSection(&lock);
+
+		if (measured)
+		{
+			// camera: capture -> encoder input, when the camera source set the capture time
+			LONGLONG camera = input.captureTime != 0 ? input.inputTime - input.captureTime : -1;
+			AddLatency(arrivalTime - input.inputTime, H264SinkQpcNow() - input.inputTime, camera);
+			if (firstCheck && verbose)
+			{
+				printf("  latency: first sample found at the encoder input (sample time %lld ms): encoder %lld ms, %s",
+					sampleTime / 10000, (arrivalTime - input.inputTime) / 10000,
+					camera >= 0 ? "camera " : "no capture time at the encoder input\n");
+				if (camera >= 0) printf("%lld ms\n", camera / 10000);
+			}
+		}
+		else if (firstCheck)
+		{
+			if (!haveSampleTime) printf("  latency not measured: encoded sample without sample time\n");
+			else if (nearest < 0) printf("  latency not measured: the encoder hook saw no input sample\n");
+			else printf("  latency not measured: no encoder input with the sample time %lld ms (nearest %lld ms away)\n",
+				sampleTime / 10000, nearest / 10000);
+		}
 		return SUCCEEDED(hr) ? requestHr : hr;
 	}
 

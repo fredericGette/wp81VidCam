@@ -59,6 +59,20 @@ The phone waits for a client on TCP port 5000 (it prints its addresses), and ope
   ffmpeg -framerate 30 -f h264 -i tcp://<phone-ip>:5000 -c copy out.mp4
   ```
   A raw H.264 stream has no timestamps: give the frame rate of the video to the player (`-framerate`). Without it a player guesses (VLC: 25 fps), plays slower than the phone sends, and the delay grows until frames are dropped.
+  For the lowest delay with ffplay, also skip the analysis of the start of the stream (otherwise several seconds are buffered, and never caught up), and display each frame as soon as it's decoded:
+  ```
+  ffplay -fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 -framedrop -vf setpts=0 -f h264 tcp://<phone-ip>:5000
+  ```
+
+While streaming, the status line shows every second the latency of the frames on the phone (in ms):
+```
+  12 s  360 frames  4100 KB  cam 60  enc 35/40/55  sent 41/60 ms
+```
+- `cam` (avg): from the capture of the frame to its input in the encoder (camera pipeline, the exposure excepted). Only when the camera source sets the capture time (`MFSampleExtension_DeviceTimestamp`) on the frames.
+- `enc` (min/avg/max): from the input of the frame in the encoder to the encoded frame reaching the sink.
+- `sent` (avg/max): from the input in the encoder to the frame given to the socket (`send()` blocks when the network is slower than the encoder).
+
+The encoder of the Lumia 520 (`QcVidEncmftH2648930.dll`) doesn't copy the capture time to the encoded frames, and the presentation clock of the capture engine follows the samples (clock - sample time is always one frame): so `IMFTransform::ProcessInput` of the encoder is hooked (vtable patch, like the camera sounds) to note when each frame enters it, and the sink finds the frame again by its sample time. The encoder has a low-latency mode (`MF_LOW_LATENCY`, read from its attributes when it begins streaming and given to the hardware): measured useless on the Lumia 520, the encoder takes 17 ms per frame with or without it (no B-frames, no lookahead). With `-v`, the attributes of the first encoded frame are printed, and the first measurement explains itself. The rest of the delay seen on a screen is the network and the player.
 
 ## How it works
 
@@ -75,7 +89,7 @@ The application uses the WinRT `MediaCapture` API without app identity, as [wp81
 
 - Video resolutions of the back camera: 160x120, 320x240, 640x480, 864x480 and 1280x720, all at 30 fps (`wp81vidcam -l`).
 - Default bitrate: about 0.1 bit per pixel (2.8 Mbit/s at 720p30, 0.9 Mbit/s at 640x480). A profile created with `VideoEncodingQuality.Auto` ignores the bitrate when recording to a file (about 9.5 Mbit/s at 720p), so "auto" starts from a fixed quality and gets the size and frame rate of the camera format.
-- The encoder produces H.264 Main profile, one keyframe per second, Annex-B with SPS/PPS in each keyframe and access unit delimiters.
+- The encoder produces H.264 Constrained Baseline profile (as reported by ffplay: no B-frames), one keyframe per second, Annex-B with SPS/PPS in each keyframe and access unit delimiters.
 - MediaCapture expects the custom sink to already have its stream sink (it calls `GetStreamSinkCount` and fails with `MF_E_INVALIDREQUEST` when there is none), and it configures the encoder from the media type offered by that stream sink: the type must be complete (size, frame rate, bitrate), otherwise it tries to send uncompressed NV12 to the sink (`MF_E_INVALIDMEDIATYPE`).
 
 ## Deployment

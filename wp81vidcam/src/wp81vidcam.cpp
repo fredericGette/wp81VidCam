@@ -290,6 +290,93 @@ static HRESULT MuteCameraSounds()
 }
 
 // ---------------------------------------------------------------------------------------------------
+// H.264 encoder of the Lumia 520 (QcVidEncmftH2648930.dll, CQCVideoEncoderMft, hardware MFT)
+//
+// Latency: the encoder doesn't copy the capture time to its output samples. IMFTransform::ProcessInput is hooked
+// to note when each frame enters the encoder (and its capture time, set by the camera source); the sink finds
+// the frame again by its sample time.
+// Same technique as the capture engine: an instance is created to reach the vtable (shared by all the
+// instances, the module is the one loaded by the capture engine), and kept alive to pin the DLL.
+// Note: the encoder has a low-latency mode (MF_LOW_LATENCY read from its attributes in OnBeginStreaming, given to
+// the hardware), measured useless on the Lumia 520: 17 ms per frame with or without it (no B-frames, no lookahead).
+
+#define QCVIDENC_DLL "C:\\Windows\\System32\\QcVidEncmftH2648930.dll"
+// CQCVideoEncoderMft {7790ee16-08e3-426d-aada-f96774308ea1} (DllGetClassObject of the DLL)
+static const GUID CLSID_QcVideoEncoderMft_ =
+	{ 0x7790ee16, 0x08e3, 0x426d, { 0xaa, 0xda, 0xf9, 0x67, 0x74, 0x30, 0x8e, 0xa1 } };
+// IMFTransform {bf94c121-5b05-4e6f-8000-ba598961414d}
+static const GUID IID_IMFTransform_ =
+	{ 0xbf94c121, 0x5b05, 0x4e6f, { 0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d } };
+// MFSampleExtension_DeviceTimestamp {8f3e35e7-2dcd-4887-8622-2a58baa652b0}: capture time (QPC, 100 ns)
+static const GUID MFSampleExtension_DeviceTimestamp_ =
+	{ 0x8f3e35e7, 0x2dcd, 0x4887, { 0x86, 0x22, 0x2a, 0x58, 0xba, 0xa6, 0x52, 0xb0 } };
+
+// IMFTransform::ProcessInput: vtable entry 24 (after the IUnknown methods: GetStreamLimits = 3)
+#define MFT_PROCESS_INPUT_INDEX 24
+typedef HRESULT(STDMETHODCALLTYPE *MftProcessInputFn)(IUnknown *mft, DWORD streamId, IMFSample *sample, DWORD flags);
+static MftProcessInputFn realMftProcessInput = nullptr;
+static IUnknown *hookedEncoder = nullptr; // Kept alive: pins the DLL holding the patched vtable
+
+static HRESULT STDMETHODCALLTYPE HookMftProcessInput(IUnknown *mft, DWORD streamId, IMFSample *sample, DWORD flags)
+{
+	LONGLONG inputTime = H264SinkQpcNow();
+	LONGLONG sampleTime = 0, captureTime = 0;
+	BOOL haveTime = sample != nullptr && SUCCEEDED(sample->GetSampleTime(&sampleTime));
+	if (haveTime && FAILED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp_, (UINT64 *)&captureTime))) captureTime = 0;
+	HRESULT hr = realMftProcessInput(mft, streamId, sample, flags);
+	// Only the accepted samples (a refused one comes again later)
+	if (haveTime && SUCCEEDED(hr)) H264SinkNoteEncoderInput(sampleTime, inputTime, captureTime);
+	return hr;
+}
+
+// Hooks IMFTransform::ProcessInput of the encoder, before MediaCapture creates it.
+static HRESULT HookEncoder()
+{
+	HMODULE hModule = win32Api.LoadLibraryA(QCVIDENC_DLL);
+	if (hModule == NULL)
+	{
+		DWORD err = GetLastError();
+		printf("LoadLibraryA(%s) failed 0x%08lX\n", QCVIDENC_DLL, err);
+		return HRESULT_FROM_WIN32(err);
+	}
+	typedef HRESULT(STDAPICALLTYPE *DllGetClassObjectFn)(REFCLSID, REFIID, LPVOID *);
+	DllGetClassObjectFn getClassObject = (DllGetClassObjectFn)GetProcAddress(hModule, "DllGetClassObject");
+	if (getClassObject == NULL)
+	{
+		DWORD err = GetLastError();
+		printf("GetProcAddress(DllGetClassObject) in %s failed 0x%08lX\n", QCVIDENC_DLL, err);
+		return HRESULT_FROM_WIN32(err);
+	}
+
+	ComPtr<IClassFactory> classFactory;
+	HRESULT hr = getClassObject(CLSID_QcVideoEncoderMft_, __uuidof(IClassFactory), (void **)classFactory.GetAddressOf());
+	CHECK(hr, "DllGetClassObject(QcVideoEncoderMft)");
+	ComPtr<IUnknown> encoder;
+	hr = classFactory->CreateInstance(nullptr, IID_IMFTransform_, (void **)encoder.GetAddressOf());
+	CHECK(hr, "IClassFactory::CreateInstance(QcVideoEncoderMft)");
+
+	void **vtable = *(void ***)encoder.Get();
+	void **entry = &vtable[MFT_PROCESS_INPUT_INDEX];
+	if (*entry != (void *)&HookMftProcessInput)
+	{
+		DWORD oldProtect;
+		if (!VirtualProtect(entry, sizeof(void *), PAGE_READWRITE, &oldProtect))
+		{
+			DWORD err = GetLastError();
+			printf("VirtualProtect(encoder vtable) failed 0x%08lX\n", err);
+			return HRESULT_FROM_WIN32(err);
+		}
+		realMftProcessInput = (MftProcessInputFn)*entry;
+		*entry = (void *)&HookMftProcessInput;
+		VirtualProtect(entry, sizeof(void *), oldProtect, &oldProtect);
+	}
+	if (verbose) printf("Encoder IMFTransform::ProcessInput hooked\n");
+
+	hookedEncoder = encoder.Detach();
+	return S_OK;
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Formats
 
 struct VideoFormat
@@ -696,8 +783,21 @@ static void WaitForStop(DWORD durationMs, WSS::IRandomAccessStream *fileStream)
 			}
 			else
 			{
-				printf("\r  %lu s  %ld frames (%ld keyframes)  %llu KB sent   ", elapsed / 1000,
-					h264SinkStats.frames, h264SinkStats.keyFrames, TcpServer::BytesSent() / 1024);
+				// Kept under 80 columns: the line is rewritten with \r
+				printf("\r  %lu s  %ld frames  %llu KB", elapsed / 1000, h264SinkStats.frames,
+					TcpServer::BytesSent() / 1024);
+				// Latency over the last second: capture -> encoder input (avg), encoder input -> encoded
+				// (min/avg/max), encoder input -> sent (avg/max)
+				H264SinkLatency latency;
+				H264SinkTakeLatency(&latency);
+				if (latency.cameraCount > 0) printf("  cam %lld", latency.cameraSum / latency.cameraCount / 10000);
+				if (latency.count > 0)
+				{
+					printf("  enc %lld/%lld/%lld  sent %lld/%lld ms",
+						latency.encodedMin / 10000, latency.encodedSum / latency.count / 10000, latency.encodedMax / 10000,
+						latency.sentSum / latency.count / 10000, latency.sentMax / 10000);
+				}
+				printf("   ");
 			}
 		}
 		Sleep(50);
@@ -1126,6 +1226,11 @@ int main(int argc, char *argv[])
 	{
 		// Before MediaCapture creates and initializes its capture engine
 		if (!sounds && FAILED(MuteCameraSounds())) printf("Warning: the camera sounds stay enabled\n");
+		// Encoder: the latency measurement (network)
+		if (port != 0 && !listFormats && FAILED(HookEncoder()))
+		{
+			printf("Warning: encoder not hooked (other phone than the Lumia 520?): latency not measured\n");
+		}
 		hr = RecordVideo(outputPath, listFormats ? 0 : port, usePreview, listFormats, width, height, fps, quality,
 			bitrateKbps, durationMs);
 	}
