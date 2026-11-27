@@ -53,7 +53,7 @@ The phone waits for a client on TCP port 5000 (it prints its addresses), and ope
   ffmpeg -i http://<phone-ip>:5000/ -c copy out.mp4
   ```
   In VLC, lower the delay with Settings > Advanced > Network caching (e.g. 300 ms).
-- **Raw H.264** (Annex-B elementary stream: start codes, SPS/PPS before each keyframe), for a client sending nothing within 500 ms of connecting:
+- **Raw H.264** (Annex-B elementary stream: start codes, SPS/PPS before each keyframe, an access unit delimiter sent right after each frame, so that a player knows at once that the frame is complete instead of waiting 1/30 s for the next one), for a client sending nothing within 500 ms of connecting:
   ```
   ffplay -fflags nobuffer -flags low_delay -framerate 30 -f h264 tcp://<phone-ip>:5000
   ffmpeg -framerate 30 -f h264 -i tcp://<phone-ip>:5000 -c copy out.mp4

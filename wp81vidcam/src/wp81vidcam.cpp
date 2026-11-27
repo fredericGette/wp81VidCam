@@ -878,10 +878,21 @@ static HRESULT RecordToFile(WMC::IMediaCapture *capture, WMP::IMediaEncodingProf
 }
 
 // One access unit: in MPEG-TS for an HTTP client (timestamps: the player follows the clock of the phone),
-// as it is for a raw client
+// in Annex-B for a raw client, with its access unit delimiter (AUD) moved after it: a parser finds the end of
+// a frame at the start of the next access unit, so the delimiter sent at once ends the frame without waiting
+// 1/30 s for the next one. The stream stays the same (each AUD still precedes its frame).
 static BOOL SendToClient(const BYTE *data, DWORD size, LONGLONG time100ns, BOOL keyFrame)
 {
-	if (!TcpServer::IsHttp()) return TcpServer::Send(data, size);
+	if (!TcpServer::IsHttp())
+	{
+		// Leading AUD (00 00 00 01 09 xx, or 00 00 01 09 xx) of the encoder: removed
+		DWORD skip = 0;
+		if (size >= 6 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 && (data[4] & 0x1F) == 9) skip = 6;
+		else if (size >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 1 && (data[3] & 0x1F) == 9) skip = 5;
+		// AUD of the next frame, primary_pic_type 7 (any slice type)
+		static const BYTE aud[6] = { 0, 0, 0, 1, 0x09, 0xF0 };
+		return TcpServer::Send(data + skip, size - skip) && TcpServer::Send(aud, sizeof(aud));
+	}
 	const BYTE *packets;
 	DWORD packetsSize;
 	TsMuxer::MuxFrame(data, size, time100ns, keyFrame, &packets, &packetsSize);
